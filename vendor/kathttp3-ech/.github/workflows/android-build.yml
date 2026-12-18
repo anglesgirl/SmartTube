@@ -1,0 +1,101 @@
+name: Android Build
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "example/**"
+      - "kathttp3/**"
+      - "src/**"
+      - "include/**"
+      - "CMakeLists.txt"
+      - "settings.gradle.kts"
+      - "build.gradle.kts"
+      - "gradle.properties"
+      - "gradle/**"
+      - "gradlew"
+      - "scripts/build-android-deps.sh"
+      - "third_party/versions.*"
+      - "third_party/patches/**"
+      - ".github/workflows/android-build.yml"
+  push:
+    branches: [main]
+    paths:
+      - "example/**"
+      - "kathttp3/**"
+      - "src/**"
+      - "include/**"
+      - "CMakeLists.txt"
+      - "settings.gradle.kts"
+      - "build.gradle.kts"
+      - "gradle.properties"
+      - "gradle/**"
+      - "gradlew"
+      - "scripts/build-android-deps.sh"
+      - "third_party/versions.*"
+      - "third_party/patches/**"
+      - ".github/workflows/android-build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+            ${{ env.ANDROID_HOME }}/cmake/3.22.1
+            third_party/src
+            third_party/build-android
+            third_party/android-deps
+          key: android-native-deps-${{ runner.os }}-${{ hashFiles('third_party/versions.env', 'third_party/versions.cmake', 'third_party/patches/**', 'scripts/build-android-deps.sh') }}
+      - run: >-
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "platforms;android-37.0" "build-tools;37.0.0"
+          "ndk;27.0.12077973" "cmake;3.22.1"
+      - run: ln -sfn "$ANDROID_HOME/platforms/android-37.0" "$ANDROID_HOME/platforms/android-37"
+      - name: Build Android library, AAR, and example APK
+        run: >-
+          ./gradlew --no-daemon --stacktrace
+          :kathttp3:testDebugUnitTest
+          :kathttp3:lintDebug
+          :kathttp3:assembleRelease
+          :example:assembleRelease
+          :example:assembleDebug
+          -PandroidNativeDepsJobs=2 -PandroidNativeDepsParallelAbis=2
+          -Pkathttp3DohUrl="${{ secrets.KATHTTP3_DOH_URL || 'https://223.5.5.5/dns-query' }}"
+      - name: Verify release outputs
+        run: |
+          aar="$(find kathttp3/build/outputs/aar -name '*-release.aar' -print -quit)"
+          test -n "$aar"
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            unzip -Z1 "$aar" | grep -Fx "jni/$abi/libkathttp3.so"
+          done
+          apk="$(find example/build/outputs/apk -name '*.apk' -print -quit)"
+          test -n "$apk"
+          echo "example APK: $apk"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: kathttp3-android-build
+          path: |
+            kathttp3/build/outputs/aar/*.aar
+            example/build/outputs/apk/release/*.apk
+            example/build/outputs/apk/debug/*.apk
+            

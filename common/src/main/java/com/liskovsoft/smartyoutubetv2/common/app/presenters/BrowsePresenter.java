@@ -12,6 +12,7 @@ import com.liskovsoft.mediaserviceinterfaces.data.MediaGroup;
 import com.liskovsoft.sharedutils.helpers.Helpers;
 import com.liskovsoft.sharedutils.locale.LocaleUtility;
 import com.liskovsoft.sharedutils.mylogger.Log;
+import com.liskovsoft.sharedutils.http3.KatHttp3Diagnostics;
 import com.liskovsoft.sharedutils.rx.RxHelper;
 import com.liskovsoft.smartyoutubetv2.common.R;
 import com.liskovsoft.smartyoutubetv2.common.app.models.data.BrowseSection;
@@ -492,6 +493,7 @@ public class BrowsePresenter extends BasePresenter<BrowseView> implements Sectio
 
     @Override
     public void onSectionFocused(int sectionId) {
+        KatHttp3Diagnostics.recordBrowsePresenterSectionFocused(sectionId);
         saveSelectedItems(); // save previous state
         mCurrentSection = findSectionById(sectionId);
         mCurrentVideo = null; // fast scroll through the sections (fix empty selected item)
@@ -693,6 +695,7 @@ public class BrowsePresenter extends BasePresenter<BrowseView> implements Sectio
     private void updateVideoRows(BrowseSection section, Observable<List<MediaGroup>> groups, boolean authCheck) {
         Log.d(TAG, "loadRowsHeader: Start loading section: " + section.getTitle());
 
+        KatHttp3Diagnostics.recordBrowsePresenterRowsLoadRequested(section.getId(), authCheck);
         authCheck(authCheck, () -> updateVideoRows(section, groups));
     }
 
@@ -724,6 +727,7 @@ public class BrowsePresenter extends BasePresenter<BrowseView> implements Sectio
         getView().updateSection(firstGroup);
 
         if (groups == null) {
+            KatHttp3Diagnostics.recordBrowsePresenterRowsObservableMissing(section.getId());
             // No group. Maybe just clear.
             getView().showProgressBar(false);
             return;
@@ -731,6 +735,7 @@ public class BrowsePresenter extends BasePresenter<BrowseView> implements Sectio
 
         AtomicInteger groupIndex = new AtomicInteger(-1);
 
+        KatHttp3Diagnostics.recordBrowsePresenterRowsObservableSubscribed(section.getId());
         Disposable updateAction = groups
                 .subscribe(
                         mediaGroups -> {

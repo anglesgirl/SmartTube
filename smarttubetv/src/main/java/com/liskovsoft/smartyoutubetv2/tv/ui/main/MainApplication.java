@@ -8,6 +8,7 @@ import androidx.work.Configuration;
 
 import com.liskovsoft.sharedutils.helpers.Helpers;
 import com.liskovsoft.sharedutils.helpers.MessageHelpers;
+import com.liskovsoft.sharedutils.http3.KatHttp3Diagnostics;
 import com.liskovsoft.smartyoutubetv2.common.app.models.data.BrowseSection;
 import com.liskovsoft.smartyoutubetv2.common.app.presenters.BrowsePresenter;
 import com.liskovsoft.smartyoutubetv2.common.app.views.AddDeviceView;
@@ -58,6 +59,7 @@ public class MainApplication extends MultiDexApplication implements Configuratio
     @Override
     public void onCreate() {
         super.onCreate();
+        KatHttp3Diagnostics.processSessionId();
 
         // ByeByeDPI fix
         // https://android-review.googlesource.com/c/platform/external/conscrypt/+/89408/
@@ -206,14 +208,9 @@ public class MainApplication extends MultiDexApplication implements Configuratio
         if (e instanceof OutOfMemoryError || e.getCause() instanceof OutOfMemoryError) {
             Class<?> view = ViewManager.instance(getApplicationContext()).getTopView();
             if (view == PlaybackView.class) {
-                PlayerTweaksData tweaksData = PlayerTweaksData.instance(getApplicationContext());
                 PlayerData playerData = PlayerData.instance(getApplicationContext());
-                int playerDataSource = tweaksData.getPlayerDataSource();
                 int videoBufferType = playerData.getVideoBufferType();
-                if (playerDataSource == PlayerTweaksData.PLAYER_DATA_SOURCE_OKHTTP) {
-                    tweaksData.setPlayerDataSource(PlayerTweaksData.PLAYER_DATA_SOURCE_DEFAULT);
-                    tweaksData.persistNow();
-                } else if (videoBufferType == PlayerData.BUFFER_HIGH || videoBufferType == PlayerData.BUFFER_HIGHEST) {
+                if (videoBufferType == PlayerData.BUFFER_HIGH || videoBufferType == PlayerData.BUFFER_HIGHEST) {
                     playerData.setVideoBufferType(PlayerData.BUFFER_MEDIUM);
                     playerData.persistNow();
                 }

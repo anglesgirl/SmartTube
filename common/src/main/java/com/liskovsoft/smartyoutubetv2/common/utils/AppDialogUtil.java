@@ -868,29 +868,13 @@ public class AppDialogUtil {
         PlayerTweaksData playerTweaksData = PlayerTweaksData.instance(context);
         List<OptionItem> options = new ArrayList<>();
 
-        options.add(UiOptionItem.from(context.getString(R.string.default_option),
-                context.getString(R.string.default_stack_desc),
+        options.add(UiOptionItem.from("KatHttp3 (HTTP/3 only)",
+                "Shared OkHttp API/service, Glide image, and ExoPlayer HTTP traffic use KatHttp3 with no TCP fallback. WebView and platform download services are separate. Requires Android 8 or later.",
                 option -> {
-                    playerTweaksData.setPlayerDataSource(PlayerTweaksData.PLAYER_DATA_SOURCE_DEFAULT);
+                    playerTweaksData.setPlayerDataSource(PlayerTweaksData.PLAYER_DATA_SOURCE_H3);
                     onModeSelected.run();
                 },
-                playerTweaksData.getPlayerDataSource() == PlayerTweaksData.PLAYER_DATA_SOURCE_DEFAULT));
-
-        options.add(UiOptionItem.from("Cronet",
-                context.getString(R.string.cronet_desc),
-                option -> {
-                    playerTweaksData.setPlayerDataSource(PlayerTweaksData.PLAYER_DATA_SOURCE_CRONET);
-                    onModeSelected.run();
-                },
-                playerTweaksData.getPlayerDataSource() == PlayerTweaksData.PLAYER_DATA_SOURCE_CRONET));
-
-        options.add(UiOptionItem.from("OkHttp",
-                context.getString(R.string.okhttp_desc),
-                option -> {
-                    playerTweaksData.setPlayerDataSource(PlayerTweaksData.PLAYER_DATA_SOURCE_OKHTTP);
-                    onModeSelected.run();
-                },
-                playerTweaksData.getPlayerDataSource() == PlayerTweaksData.PLAYER_DATA_SOURCE_OKHTTP));
+                playerTweaksData.getPlayerDataSource() == PlayerTweaksData.PLAYER_DATA_SOURCE_H3));
 
         return OptionCategory.from(
                 PLAYER_ENGINE_ID,

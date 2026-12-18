@@ -31,7 +31,6 @@ include modulePrefix + 'extension-flac'
 // include modulePrefix + 'extension-gvr' // absent in mavenCentral
 // include modulePrefix + 'extension-ima' // absent in mavenCentral
 include modulePrefix + 'extension-cast'
-include modulePrefix + 'extension-cronet'
 include modulePrefix + 'extension-mediasession'
 include modulePrefix + 'extension-okhttp'
 include modulePrefix + 'extension-opus'
@@ -55,7 +54,6 @@ project(modulePrefix + 'extension-flac').projectDir = new File(rootDir, 'extensi
 // project(modulePrefix + 'extension-gvr').projectDir = new File(rootDir, 'extensions/gvr') // absent in mavenCentral
 // project(modulePrefix + 'extension-ima').projectDir = new File(rootDir, 'extensions/ima') // absent in mavenCentral
 project(modulePrefix + 'extension-cast').projectDir = new File(rootDir, 'extensions/cast')
-project(modulePrefix + 'extension-cronet').projectDir = new File(rootDir, 'extensions/cronet')
 project(modulePrefix + 'extension-mediasession').projectDir = new File(rootDir, 'extensions/mediasession')
 project(modulePrefix + 'extension-okhttp').projectDir = new File(rootDir, 'extensions/okhttp')
 project(modulePrefix + 'extension-opus').projectDir = new File(rootDir, 'extensions/opus')

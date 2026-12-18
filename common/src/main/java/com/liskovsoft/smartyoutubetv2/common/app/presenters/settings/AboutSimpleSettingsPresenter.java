@@ -33,6 +33,8 @@ public class AboutSimpleSettingsPresenter extends BasePresenter<Void> {
 
         AppDialogPresenter settingsPresenter = AppDialogPresenter.instance(getContext());
 
+        appendH3Diagnostics(settingsPresenter);
+
         appendAutoUpdateSwitch(settingsPresenter);
 
         appendUpdateCheckButton(settingsPresenter);
@@ -40,6 +42,12 @@ public class AboutSimpleSettingsPresenter extends BasePresenter<Void> {
         appendInstallBridge(settingsPresenter);
 
         settingsPresenter.showDialog(mainTitle);
+    }
+
+    private void appendH3Diagnostics(AppDialogPresenter settingsPresenter) {
+        OptionItem diagnosticsOption = UiOptionItem.from("H3 / DNS 诊断（测试）",
+                option -> H3DiagnosticsPresenter.instance(getContext()).show());
+        settingsPresenter.appendSingleButton(diagnosticsOption);
     }
 
     private void appendAutoUpdateSwitch(AppDialogPresenter settingsPresenter) {

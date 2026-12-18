@@ -12,9 +12,7 @@ import com.liskovsoft.youtubeapi.service.internal.MediaServiceData;
 
 public class PlayerTweaksData implements ProfileChangeListener {
     private static final String VIDEO_PLAYER_TWEAKS_DATA = "video_player_tweaks_data";
-    public static final int PLAYER_DATA_SOURCE_DEFAULT = 0;
-    public static final int PLAYER_DATA_SOURCE_OKHTTP = 1;
-    public static final int PLAYER_DATA_SOURCE_CRONET = 2;
+    public static final int PLAYER_DATA_SOURCE_H3 = 0;
     public static final int PLAYER_BUTTON_VIDEO_ZOOM = 1;
     public static final int PLAYER_BUTTON_SEARCH = 1 << 1;
     public static final int PLAYER_BUTTON_PIP = 1 << 2;
@@ -290,11 +288,11 @@ public class PlayerTweaksData implements ProfileChangeListener {
     }
 
     public int getPlayerDataSource() {
-        return mPlayerDataSource;
+        return PLAYER_DATA_SOURCE_H3;
     }
 
     public void setPlayerDataSource(int dataSource) {
-        mPlayerDataSource = dataSource;
+        mPlayerDataSource = PLAYER_DATA_SOURCE_H3;
         persistData();
     }
 
@@ -748,7 +746,7 @@ public class PlayerTweaksData implements ProfileChangeListener {
         mIsSpeedButtonOldBehaviorEnabled = Helpers.parseBoolean(split, 23, false);
         mIsButtonLongClickEnabled = Helpers.parseBoolean(split, 24, true);
         mIsLongSpeedListEnabled = Helpers.parseBoolean(split, 25, true);
-        mPlayerDataSource = Helpers.parseInt(split, 26, Utils.getFasterDataSource());
+        mPlayerDataSource = PLAYER_DATA_SOURCE_H3; // Normalize legacy Default/OkHttp/Cronet settings.
         //mPlayerDataSource = Helpers.parseInt(split, 26, PLAYER_DATA_SOURCE_DEFAULT);
         mUnlockAllFormats = Helpers.parseBoolean(split, 27, false);
         mIsDashUrlStreamsForced = Helpers.parseBoolean(split, 28, false);
@@ -773,8 +771,6 @@ public class PlayerTweaksData implements ProfileChangeListener {
         mIsRememberPositionOfLiveVideosEnabled = Helpers.parseBoolean(split, 46, true);
         mIsOculusQuestFixEnabled = Helpers.parseBoolean(split, 47, Utils.isOculusQuest());
         // mPlayerDataSource was here
-        // Cronet is buffering too, unfortunately, so leave the default as a safest method (e.g. for "strtarmenia")
-        // mPlayerDataSource = Helpers.parseInt(split, 48, PLAYER_DATA_SOURCE_DEFAULT);
         mIsExtraLongSpeedListEnabled = Helpers.parseBoolean(split, 49, false);
         mIsQuickSkipVideosEnabled = Helpers.parseBoolean(split, 50, false);
         mIsNetworkErrorFixingDisabled = Helpers.parseBoolean(split, 51, false);

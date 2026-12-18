@@ -52,8 +52,6 @@ allprojects {
         resolutionStrategy.force 'androidx.core:core-ktx:' + kotlinCoreXVersion
         resolutionStrategy.force 'androidx.core:core:' + coreXVersion
         resolutionStrategy.force 'androidx.annotation:annotation:' + annotationXVersion
-        // Downgrade Cronet version for cronet-okhttp
-        resolutionStrategy.force 'org.chromium.net:cronet-api:' + cronetApiVersion
         resolutionStrategy.force 'androidx.multidex:multidex:' + multiDexVersion
 
         // Replace with modded library (leanback-1.0.0)
@@ -67,4 +65,38 @@ allprojects {
         //     substitute module('androidx.leanback:leanback') using project(':leanback-1.0.0')
         // }
     }
+}
+
+tasks.register('buildAndroidNativeDeps', Exec) {
+    group = 'build'
+    description = 'Builds the pinned KatHttp3 BoringSSL, nghttp3, and ngtcp2 Android dependencies'
+    def vendorRoot = file('vendor/kathttp3-ech')
+    workingDir vendorRoot
+
+    def configuredAbis = (findProperty('kathttp3Abis') ?: 'arm64-v8a,armeabi-v7a,x86').toString()
+            .split(',').collect { it.trim() }.findAll { !it.isEmpty() }
+    def command = ['bash', 'scripts/build-android-deps.sh', '--jobs', '3']
+    configuredAbis.each { abi -> command.addAll(['--abi', abi]) }
+    commandLine command
+
+    def sdkRoot = System.getenv('ANDROID_SDK_ROOT') ?: System.getenv('ANDROID_HOME')
+    if (!sdkRoot) {
+        def localProperties = rootProject.file('local.properties')
+        if (localProperties.exists()) {
+            def properties = new Properties()
+            localProperties.withInputStream { properties.load(it) }
+            sdkRoot = properties.getProperty('sdk.dir')?.replace('\\:', ':')?.replace('\\\\', '\\')
+        }
+    }
+    if (sdkRoot) {
+        environment 'ANDROID_SDK_ROOT', sdkRoot
+        def ndkDir = new File(sdkRoot, 'ndk/28.2.13676358')
+        if (ndkDir.isDirectory()) environment 'ANDROID_NDK_HOME', ndkDir.absolutePath
+    }
+
+    inputs.files('vendor/kathttp3-ech/scripts/build-android-deps.sh',
+            'vendor/kathttp3-ech/third_party/versions.env',
+            'vendor/kathttp3-ech/third_party/versions.cmake')
+    inputs.dir('vendor/kathttp3-ech/third_party/patches')
+    outputs.dir('vendor/kathttp3-ech/third_party/android-deps')
 }

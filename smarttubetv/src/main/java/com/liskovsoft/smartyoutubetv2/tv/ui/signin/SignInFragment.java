@@ -68,7 +68,15 @@ public class SignInFragment extends GuidedStepSupportFragment implements SignInV
 
         getGuidanceStylist().getTitleView().setText(userCode);
 
-        mFullSignInUrl = fullSignInUrl != null ? fullSignInUrl : signInUrl;
+        mFullSignInUrl = !TextUtils.isEmpty(fullSignInUrl) ? fullSignInUrl :
+                (!TextUtils.isEmpty(signInUrl) ? signInUrl : null);
+
+        if (mFullSignInUrl == null) {
+            getGuidanceStylist().getDescriptionView().setText("");
+            getGuidanceStylist().getIconView().setImageDrawable(
+                    ContextCompat.getDrawable(getContext(), R.drawable.activate_account_qrcode));
+            return;
+        }
 
         Glide.with(getContext())
                 .load(Utils.toQrCodeLink(mFullSignInUrl))

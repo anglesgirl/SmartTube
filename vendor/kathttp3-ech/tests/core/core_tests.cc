@@ -1,0 +1,696 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <condition_variable>
+#include <iostream>
+#include <memory>
+#include <mutex>
+
+#include "connection_state.h"
+#include "cookie_jar.h"
+#include "dns.h"
+#include "dns_wait.h"
+#include "flow_control.h"
+#include "handshake_race.h"
+#include "handshake_stream_buffer.h"
+#include "header_list.h"
+#include "jni_body_batch.h"
+#include "kathttp3.h"
+#include "lazy_worker_start.h"
+#include "network_change.h"
+#include "precommit_failover.h"
+#include "redirect.h"
+#include "request.h"
+#include "request_body_offset.h"
+#include "time_util.h"
+#include "udp_error.h"
+#include "udp_socket.h"
+#include "url.h"
+#include "wakeup_coalescer.h"
+
+using namespace kathttp3;
+int main() {
+    // The QUIC worker is elected only after the first Job is visible. This
+    // prevents an empty worker from exiting before the initial submission.
+    LazyWorkerStart worker_start;
+    assert(!worker_start.started());
+    assert(worker_start.claim_after_enqueue());
+    assert(worker_start.started());
+    assert(!worker_start.claim_after_enqueue());
+
+    Url u;
+    assert(parse_url("https://example.com/a?q=1#ignored", u));
+    assert(u.host == "example.com" && u.request_target() == "/a?q=1");
+    assert(u.port == 0 && u.authority() == "example.com");
+    assert(parse_url("https://example.com:8443/a", u));
+    assert(u.authority() == "example.com:8443");
+    assert(parse_url("https://example.com/a?", u));
+    assert(u.request_target() == "/a?");
+    assert(u.to_string() == "https://example.com/a?");
+    assert(parse_url("https://example.com?", u));
+    assert(u.request_target() == "/?");
+    assert(u.to_string() == "https://example.com/?");
+    assert(parse_url("HTTPS://example.com/a", u) && u.scheme == "https");
+    assert(!parse_url(std::string("h\x80ttps://example.com/", 21), u));
+    assert(!parse_url("http://example.com", u));
+    assert(!parse_url("https://example.com:99999/", u));
+    assert(parse_url("https://[::1]:443/", u));
+    assert(u.authority() == "[::1]");
+    assert(u.to_string() == "https://[::1]/");
+    assert(parse_url("https://[2001:db8::1]:8443/a", u));
+    assert(u.authority() == "[2001:db8::1]:8443");
+    assert(u.to_string() == "https://[2001:db8::1]:8443/a");
+    assert(!parse_url("https://::1/", u));
+    assert(!parse_url("https://[::1]suffix/", u));
+    assert(!parse_url("https://[not-ipv6]/", u));
+    assert(parse_url("HTTPS://example.com/a%20b;v?q=x/y?z#fragment", u));
+    assert(u.path == "/a%20b;v" && u.query == "q=x/y?z");
+    assert(!parse_url("https://exa mple.com/", u));
+    assert(!parse_url("https://example.com/a path", u));
+    assert(!parse_url("https://example.com/a\\path", u));
+    assert(!parse_url("https://example.com/%", u));
+    assert(!parse_url("https://example.com/%GG", u));
+    assert(!parse_url("https://example.com/path#bad%", u));
+    assert(!parse_url("https://example.com/[raw-bracket]", u));
+    HeaderList h;
+    h.add("Content-Type", "text/plain");
+    assert(h.get("content-type") == "text/plain");
+    // Public request input accepts conventional mixed-case names but stores
+    // the HTTP/3 wire form in lowercase.
+    kathttp3_request* request = kathttp3_request_create("GET", "https://example.com/");
+    assert(request != nullptr);
+    assert(kathttp3_request_add_header(request, "TE", " Trailers\t") == KATHTTP3_OK);
+    assert(kathttp3_request_add_header(request, "Connection", "close") == KATHTTP3_ERR_INVALID_ARG);
+    assert(kathttp3_request_add_header(request, "Keep-Alive", "timeout=5") ==
+           KATHTTP3_ERR_INVALID_ARG);
+    assert(kathttp3_request_add_header(request, "TE", "gzip") == KATHTTP3_ERR_INVALID_ARG);
+    assert(kathttp3_request_add_header(request, "bad(name", "value") == KATHTTP3_ERR_INVALID_ARG);
+    assert(kathttp3_request_add_header(request, "x-control", "bad\x01value") ==
+           KATHTTP3_ERR_INVALID_ARG);
+    const std::array<uint8_t, 3> initial_request_body{{1, 2, 3}};
+    assert(kathttp3_request_set_body(request, initial_request_body.data(),
+                                     initial_request_body.size()) == KATHTTP3_OK);
+    assert(kathttp3_request_set_body(request, nullptr, 1) == KATHTTP3_ERR_INVALID_ARG);
+    assert(request->body ==
+           std::vector<uint8_t>(initial_request_body.begin(), initial_request_body.end()));
+    assert(kathttp3_request_set_body(request, nullptr, 0) == KATHTTP3_OK);
+    assert(request->body.empty());
+    kathttp3_request_destroy(request);
+    assert(kathttp3_request_create("", "https://example.com/") == nullptr);
+    assert(kathttp3_request_create("BAD METHOD", "https://example.com/") == nullptr);
+    request = kathttp3_request_create("POST", "https://example.com/");
+    const std::array<uint8_t, 3> request_body{'a', 'b', 'c'};
+    assert(kathttp3_request_set_body(request, request_body.data(), request_body.size()) ==
+           KATHTTP3_OK);
+    assert(kathttp3_request_add_header(request, "Content-Length", "3") == KATHTTP3_OK);
+    assert(kathttp3_request_add_header(request, "Content-Length", "3") == KATHTTP3_OK);
+    assert(validate_request_body_framing(*request));
+    kathttp3_request_destroy(request);
+    request = kathttp3_request_create("POST", "https://example.com/");
+    assert(kathttp3_request_set_body(request, request_body.data(), request_body.size()) ==
+           KATHTTP3_OK);
+    assert(kathttp3_request_add_header(request, "Content-Length", "2") == KATHTTP3_OK);
+    assert(!validate_request_body_framing(*request));
+    kathttp3_request_destroy(request);
+    request = kathttp3_request_create("POST", "https://example.com/");
+    assert(kathttp3_request_add_header(request, "Content-Length", "invalid") == KATHTTP3_OK);
+    assert(!validate_request_body_framing(*request));
+    kathttp3_request_destroy(request);
+    request = kathttp3_request_create("POST", "https://example.com/");
+    assert(kathttp3_request_set_streaming_body(request, -1) == KATHTTP3_OK);
+    assert(kathttp3_request_add_header(request, "Content-Length", "7") == KATHTTP3_OK);
+    assert(validate_request_body_framing(*request));
+    assert(request->streaming_body_length == 7);
+    assert(kathttp3_request_set_body(request, request_body.data(), request_body.size()) ==
+           KATHTTP3_OK);
+    assert(!request->streaming_body && request->streaming_body_length == -1);
+    assert(!validate_request_body_framing(*request));
+    kathttp3_request_destroy(request);
+    Response response;
+    response.status_code = 303;
+    response.headers.add("location", "/next");
+    Url from;
+    assert(parse_url("https://example.com/a/b", from));
+    RedirectPolicy redirects;
+    auto d = redirects.evaluate("POST", from, response, true, 3);
+    assert(d.follow && d.drop_body && d.new_method == "GET" &&
+           d.new_url == "https://example.com/next");
+    d = redirects.evaluate("PUT", from, response, true, 3);
+    assert(d.follow && d.drop_body && d.new_method == "GET");
+    d = redirects.evaluate("HEAD", from, response, true, 3);
+    assert(d.follow && d.drop_body && d.new_method == "HEAD");
+    response.status_code = 301;
+    d = redirects.evaluate("POST", from, response, true, 3);
+    assert(d.follow && d.drop_body && d.new_method == "GET");
+    d = redirects.evaluate("PUT", from, response, true, 3);
+    assert(d.follow && !d.drop_body && d.new_method == "PUT");
+    response.status_code = 302;
+    d = redirects.evaluate("POST", from, response, true, 3);
+    assert(d.follow && d.drop_body && d.new_method == "GET");
+    d = redirects.evaluate("PATCH", from, response, true, 3);
+    assert(d.follow && !d.drop_body && d.new_method == "PATCH");
+    response.status_code = 303;
+    assert(parse_url("https://example.com/a/b/c?old=1", from));
+    response.headers.clear();
+    response.headers.add("location", "?new=2");
+    d = redirects.evaluate("GET", from, response, true, 3);
+    assert(d.follow && d.new_url == "https://example.com/a/b/c?new=2");
+    response.headers.clear();
+    response.headers.add("location", "../next");
+    d = redirects.evaluate("GET", from, response, true, 3);
+    assert(d.follow && d.new_url == "https://example.com/a/next");
+    response.headers.clear();
+    response.headers.add("location", "/a/./b/../c");
+    d = redirects.evaluate("GET", from, response, true, 3);
+    assert(d.follow && d.new_url == "https://example.com/a/c");
+    response.headers.clear();
+    response.headers.add("location", "#fragment");
+    d = redirects.evaluate("GET", from, response, true, 3);
+    assert(d.follow && d.new_url == "https://example.com/a/b/c?old=1");
+    response.status_code = 307;
+    response.headers.clear();
+    response.headers.add("location", "//other.example/next");
+    d = redirects.evaluate("POST", from, response, true, 3);
+    assert(d.follow && d.cross_origin && !d.drop_body && d.new_method == "POST");
+    d = redirects.evaluate("GET", from, response, true, 3);
+    assert(d.follow && !d.drop_body && d.new_method == "GET");
+    response.status_code = 302;
+    response.headers.clear();
+    response.headers.add("location", "http://example.com/plaintext");
+    assert(!redirects.evaluate("GET", from, response, true, 3).follow);
+    CookieJar jar;
+    HeaderList set;
+    set.add("set-cookie", "a=b; Secure; Path=/");
+    jar.store(from, set);
+    const auto cookie = jar.cookie_header(from);
+    assert(cookie == "a=b");
+    jar.store(from, "scoped=yes; Domain=example.com; Path=/a; Secure");
+    const auto scoped_at_origin = jar.cookie_header(from);
+    assert(scoped_at_origin.find("scoped=yes") != std::string::npos);
+    Url other;
+    assert(parse_url("https://evil.example/a", other));
+    const auto scoped_at_other = jar.cookie_header(other);
+    assert(scoped_at_other.find("scoped=yes") == std::string::npos);
+    jar.store(from, "scoped=gone; Domain=example.com; Path=/a; Max-Age=0");
+    const auto expired_cookie = jar.cookie_header(from);
+    assert(expired_cookie.find("scoped=") == std::string::npos);
+    jar.store(from, "dated=present; Path=/a; Secure");
+    jar.store(from, "dated=gone; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/a; Secure");
+    const auto dated_cookie = jar.cookie_header(from);
+    assert(dated_cookie.find("dated=") == std::string::npos);
+    jar.store(from, "future=present; Expires=Wed, 09 Jun 2038 10:18:14 GMT; Path=/a; Secure");
+    const auto future_cookie = jar.cookie_header(from);
+    assert(future_cookie.find("future=present") != std::string::npos);
+    jar.store(from,
+              "precedence=gone; Max-Age=0; Expires=Wed, 09 Jun 2038 10:18:14 GMT; Path=/a; "
+              "Secure");
+    const auto precedence_cookie = jar.cookie_header(from);
+    assert(precedence_cookie.find("precedence=") == std::string::npos);
+    CookieJar ordered_jar;
+    ordered_jar.store(from, "id=root; Path=/; Secure");
+    ordered_jar.store(from, "id=deep; Path=/a; Secure");
+    Url nested;
+    assert(parse_url("https://example.com/a/b?ignored=1", nested));
+    const auto ordered_cookie = ordered_jar.cookie_header(nested);
+    assert(ordered_cookie == "id=deep; id=root");
+    ordered_jar.store(from, "query-path=bad; Path=/a/b?ignored=1; Secure");
+    const auto query_path_cookie = ordered_jar.cookie_header(nested);
+    assert(query_path_cookie.find("query-path=") == std::string::npos);
+
+    // Resolver work is deliberately dispatched off the QUIC worker.  The
+    // callback receives owned values, and cancellation suppresses delivery.
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    std::mutex dns_mutex;
+    std::condition_variable dns_ready;
+    bool dns_done = false;
+    std::vector<ResolvedEndpoint> endpoints;
+    auto resolver = std::make_shared<CallbackResolver>(
+        [](const std::string&, uint16_t port, const std::atomic<bool>*) {
+            return std::vector<ResolvedEndpoint>{{"2001:db8::1", port, AF_INET6},
+                                                 {"192.0.2.1", port, AF_INET}};
+        });
+    const bool scheduled = resolve_async(resolver, "example.test", 443, cancelled,
+                                         [&](std::vector<ResolvedEndpoint> result) {
+                                             std::lock_guard<std::mutex> lock(dns_mutex);
+                                             endpoints = std::move(result);
+                                             dns_done = true;
+                                             dns_ready.notify_one();
+                                         });
+    assert(scheduled);
+    {
+        std::unique_lock<std::mutex> lock(dns_mutex);
+        assert(dns_ready.wait_for(lock, std::chrono::seconds(1), [&] { return dns_done; }));
+    }
+    assert(endpoints.size() == 2 && endpoints.front().family == AF_INET6);
+
+    // The C resolver callback is untrusted across the ABI boundary: a count
+    // larger than the supplied capacity must not index past the fixed buffer.
+    auto oversized_c_resolver = [](const char*, uint16_t, void*, kathttp3_resolved_address*,
+                                   size_t* count) {
+        *count = 65;
+        return 0;
+    };
+    assert(resolve_with_c_callback(oversized_c_resolver, nullptr, "example.test", 443).empty());
+
+    auto unterminated_c_resolver = [](const char*, uint16_t, void*,
+                                      kathttp3_resolved_address* output, size_t* count) {
+        std::fill(std::begin(output[0].ip), std::end(output[0].ip), '1');
+        output[0].port = 443;
+        output[0].family = AF_INET;
+        *count = 1;
+        return 0;
+    };
+    assert(resolve_with_c_callback(unterminated_c_resolver, nullptr, "example.test", 443).empty());
+
+    auto valid_c_resolver = [](const char*, uint16_t port, void*, kathttp3_resolved_address* output,
+                               size_t* count) {
+        std::strcpy(output[0].ip, "192.0.2.44");
+        output[0].port = port;
+        output[0].family = AF_INET;
+        *count = 1;
+        return 0;
+    };
+    const auto c_endpoints =
+        resolve_with_c_callback(valid_c_resolver, nullptr, "example.test", 443);
+    assert(c_endpoints.size() == 1 && c_endpoints[0].ip == "192.0.2.44" &&
+           c_endpoints[0].port == 443 && c_endpoints[0].family == AF_INET);
+
+    // Concurrent callers for one resolver/host/port share one upstream query.
+    // Waiters remain asynchronous and receive independent owned result values.
+    std::mutex flight_mutex;
+    std::condition_variable flight_ready;
+    std::condition_variable flight_release;
+    std::condition_variable flight_completed;
+    bool upstream_entered = false;
+    bool release_upstream = false;
+    size_t upstream_calls = 0;
+    size_t completed_waiters = 0;
+    auto single_flight_resolver = std::make_shared<CallbackResolver>(
+        [&](const std::string&, uint16_t port, const std::atomic<bool>*) {
+            std::unique_lock<std::mutex> lock(flight_mutex);
+            ++upstream_calls;
+            upstream_entered = true;
+            flight_ready.notify_one();
+            flight_release.wait(lock, [&] { return release_upstream; });
+            return std::vector<ResolvedEndpoint>{{"192.0.2.10", port, AF_INET}};
+        });
+    std::vector<std::shared_ptr<std::atomic<bool>>> flight_cancellations;
+    auto submit_waiter = [&] {
+        auto waiter_cancelled = std::make_shared<std::atomic<bool>>(false);
+        flight_cancellations.push_back(waiter_cancelled);
+        return resolve_async(single_flight_resolver, "RR2.GoogleVideo.COM.", 443, waiter_cancelled,
+                             [&](const std::vector<ResolvedEndpoint>& result) {
+                                 std::lock_guard<std::mutex> lock(flight_mutex);
+                                 if (result.size() == 1 && result.front().ip == "192.0.2.10") {
+                                     ++completed_waiters;
+                                 }
+                                 flight_completed.notify_one();
+                             });
+    };
+    const bool first_flight_scheduled = submit_waiter();
+    assert(first_flight_scheduled);
+    {
+        std::unique_lock<std::mutex> lock(flight_mutex);
+        const bool entered =
+            flight_ready.wait_for(lock, std::chrono::seconds(1), [&] { return upstream_entered; });
+        assert(entered);
+    }
+    constexpr size_t kSharedDnsWaiters = 50;
+    for (size_t i = 1; i < kSharedDnsWaiters; ++i) {
+        const bool waiter_scheduled = submit_waiter();
+        assert(waiter_scheduled);
+    }
+    {
+        std::lock_guard<std::mutex> lock(flight_mutex);
+        release_upstream = true;
+    }
+    flight_release.notify_one();
+    {
+        std::unique_lock<std::mutex> lock(flight_mutex);
+        const bool all_completed = flight_completed.wait_for(
+            lock, std::chrono::seconds(1), [&] { return completed_waiters == kSharedDnsWaiters; });
+        assert(all_completed);
+        assert(upstream_calls == 1);
+    }
+
+    // Cancelling one waiter must not cancel the shared lookup for its peers.
+    upstream_entered = false;
+    release_upstream = false;
+    completed_waiters = 0;
+    auto cancelled_waiter = std::make_shared<std::atomic<bool>>(false);
+    auto live_waiter = std::make_shared<std::atomic<bool>>(false);
+    const bool cancelled_flight_scheduled =
+        resolve_async(single_flight_resolver, "youtubei.googleapis.com", 443, cancelled_waiter,
+                      [&](std::vector<ResolvedEndpoint>) {
+                          std::lock_guard<std::mutex> lock(flight_mutex);
+                          completed_waiters += 100;
+                          flight_completed.notify_one();
+                      });
+    assert(cancelled_flight_scheduled);
+    {
+        std::unique_lock<std::mutex> lock(flight_mutex);
+        const bool entered =
+            flight_ready.wait_for(lock, std::chrono::seconds(1), [&] { return upstream_entered; });
+        assert(entered);
+    }
+    const bool live_waiter_scheduled =
+        resolve_async(single_flight_resolver, "YOUTUBEI.GOOGLEAPIS.COM.", 443, live_waiter,
+                      [&](std::vector<ResolvedEndpoint>) {
+                          std::lock_guard<std::mutex> lock(flight_mutex);
+                          ++completed_waiters;
+                          flight_completed.notify_one();
+                      });
+    assert(live_waiter_scheduled);
+    cancel_resolve(cancelled_waiter);
+    {
+        std::lock_guard<std::mutex> lock(flight_mutex);
+        release_upstream = true;
+    }
+    flight_release.notify_one();
+    {
+        std::unique_lock<std::mutex> lock(flight_mutex);
+        const bool live_completed = flight_completed.wait_for(
+            lock, std::chrono::seconds(1), [&] { return completed_waiters == 1; });
+        assert(live_completed);
+    }
+
+    // More unique hosts than the worker queue can hold move into the bounded
+    // host-pending queue instead of failing admission. Cancelling queued hosts
+    // removes their waiters and prevents their resolver callbacks from running.
+    std::mutex saturation_mutex;
+    std::condition_variable saturation_entered;
+    std::condition_variable saturation_release;
+    std::condition_variable saturation_completed;
+    bool release_saturated_workers = false;
+    size_t saturated_upstream_calls = 0;
+    size_t saturated_completions = 0;
+    auto saturation_resolver = std::make_shared<CallbackResolver>(
+        [&](const std::string&, uint16_t port, const std::atomic<bool>*) {
+            std::unique_lock<std::mutex> lock(saturation_mutex);
+            ++saturated_upstream_calls;
+            saturation_entered.notify_all();
+            saturation_release.wait(lock, [&] { return release_saturated_workers; });
+            return std::vector<ResolvedEndpoint>{{"192.0.2.30", port, AF_INET}};
+        });
+    constexpr size_t kSaturatedHostCount = 40;
+    std::vector<std::shared_ptr<std::atomic<bool>>> saturated_cancellations;
+    saturated_cancellations.reserve(kSaturatedHostCount);
+    for (size_t i = 0; i < kSaturatedHostCount; ++i) {
+        auto token = std::make_shared<std::atomic<bool>>(false);
+        saturated_cancellations.push_back(token);
+        const bool accepted =
+            resolve_async(saturation_resolver, "queue-" + std::to_string(i) + ".test", 443, token,
+                          [&](std::vector<ResolvedEndpoint>) {
+                              std::lock_guard<std::mutex> lock(saturation_mutex);
+                              ++saturated_completions;
+                              saturation_completed.notify_all();
+                          });
+        assert(accepted);
+    }
+    {
+        std::unique_lock<std::mutex> lock(saturation_mutex);
+        assert(saturation_entered.wait_for(lock, std::chrono::seconds(1),
+                                           [&] { return saturated_upstream_calls == 2; }));
+    }
+    for (size_t i = 2; i < saturated_cancellations.size(); ++i)
+        cancel_resolve(saturated_cancellations[i]);
+    {
+        std::lock_guard<std::mutex> lock(saturation_mutex);
+        release_saturated_workers = true;
+    }
+    saturation_release.notify_all();
+    {
+        std::unique_lock<std::mutex> lock(saturation_mutex);
+        assert(saturation_completed.wait_for(lock, std::chrono::seconds(1),
+                                             [&] { return saturated_completions == 2; }));
+        assert(saturated_upstream_calls == 2);
+    }
+
+    // A replacement Android Network gets a distinct flight even for the same
+    // hostname, so it cannot inherit addresses from the previous generation.
+    std::mutex generation_mutex;
+    std::condition_variable generation_entered;
+    std::condition_variable generation_release;
+    std::condition_variable generation_completed;
+    size_t generation_upstream_calls = 0;
+    size_t generation_callbacks = 0;
+    bool release_generations = false;
+    auto generation_upstream = std::make_shared<CallbackResolver>(
+        [&](const std::string&, uint16_t port, const std::atomic<bool>*) {
+            std::unique_lock<std::mutex> lock(generation_mutex);
+            ++generation_upstream_calls;
+            generation_entered.notify_all();
+            generation_release.wait(lock, [&] { return release_generations; });
+            return std::vector<ResolvedEndpoint>{{"192.0.2.20", port, AF_INET}};
+        });
+    auto generation_cache = std::make_shared<DnsCache>();
+    auto network_generation = std::make_shared<std::atomic<uint64_t>>(1);
+    auto generation_resolver =
+        std::make_shared<CachedResolver>(generation_upstream, generation_cache, network_generation);
+    auto first_generation_cancelled = std::make_shared<std::atomic<bool>>(false);
+    auto second_generation_cancelled = std::make_shared<std::atomic<bool>>(false);
+    auto generation_callback = [&](std::vector<ResolvedEndpoint>) {
+        std::lock_guard<std::mutex> lock(generation_mutex);
+        ++generation_callbacks;
+        generation_completed.notify_one();
+    };
+    const bool first_generation_scheduled =
+        resolve_async(generation_resolver, "yt3.googleusercontent.com", 443,
+                      first_generation_cancelled, generation_callback);
+    assert(first_generation_scheduled);
+    {
+        std::unique_lock<std::mutex> lock(generation_mutex);
+        const bool first_entered = generation_entered.wait_for(
+            lock, std::chrono::seconds(1), [&] { return generation_upstream_calls == 1; });
+        assert(first_entered);
+    }
+    network_generation->store(2, std::memory_order_release);
+    const bool second_generation_scheduled =
+        resolve_async(generation_resolver, "YT3.GOOGLEUSERCONTENT.COM.", 443,
+                      second_generation_cancelled, generation_callback);
+    assert(second_generation_scheduled);
+    {
+        std::unique_lock<std::mutex> lock(generation_mutex);
+        const bool both_entered = generation_entered.wait_for(
+            lock, std::chrono::seconds(1), [&] { return generation_upstream_calls == 2; });
+        assert(both_entered);
+        release_generations = true;
+    }
+    generation_release.notify_all();
+    {
+        std::unique_lock<std::mutex> lock(generation_mutex);
+        const bool both_completed = generation_completed.wait_for(
+            lock, std::chrono::seconds(1), [&] { return generation_callbacks == 2; });
+        assert(both_completed);
+    }
+    const HappyEyeballsPlan v6_primary = make_happy_eyeballs_plan(endpoints);
+    assert(v6_primary.enabled() && v6_primary.primary == 0 && v6_primary.fallback == 1);
+    std::vector<ResolvedEndpoint> v4_primary{
+        {"192.0.2.2", 443, AF_INET}, {"2001:db8::2", 443, AF_INET6}, {"192.0.2.3", 443, AF_INET}};
+    const HappyEyeballsPlan v4_plan = make_happy_eyeballs_plan(v4_primary);
+    assert(v4_plan.enabled() && v4_plan.primary == 0 && v4_plan.fallback == 1);
+    assert(!make_happy_eyeballs_plan({v4_primary.front()}).enabled());
+    assert(!make_happy_eyeballs_plan({{"invalid", 443, 0}, v4_primary.front()}).enabled());
+    assert(connection_state_accepts_new_jobs(ConnectionState::Connecting, false));
+    assert(connection_state_accepts_new_jobs(ConnectionState::Active, false));
+    assert(!connection_state_accepts_new_jobs(ConnectionState::Draining, false));
+    assert(!connection_state_accepts_new_jobs(ConnectionState::Closing, false));
+    assert(!connection_state_accepts_new_jobs(ConnectionState::Active, true));
+    assert(network_change_action({1, NetworkHandle{42}}, 1, true) == NetworkChangeAction::None);
+    assert(network_change_action({2, NetworkHandle{0}}, 1, true) == NetworkChangeAction::Reconnect);
+    assert(network_change_action({2, NetworkHandle{42}}, 1, false) ==
+           NetworkChangeAction::Reconnect);
+    assert(network_change_action({2, NetworkHandle{42}}, 1, true) == NetworkChangeAction::Migrate);
+    assert(network_change_action({2, NetworkHandle{42}}, 1, true, false) ==
+           NetworkChangeAction::Reconnect);
+    assert(udp_error_is_temporary(EAGAIN));
+    assert(udp_error_is_temporary(ENOBUFS));
+    assert(udp_error_is_network_lost(ENETUNREACH));
+    assert(udp_error_is_network_lost(EHOSTUNREACH));
+    assert(udp_error_is_network_lost(ENETDOWN));
+    assert(udp_error_is_network_lost(ECONNRESET));
+    assert(!udp_error_is_network_lost(EINVAL));
+
+    // Race selection is based on the recorded 1-RTT-ready transition, not
+    // whichever candidate happens to be processed first by poll().
+    assert(select_earliest_1rtt_candidate({300, 100}) == 1);
+    assert(select_earliest_1rtt_candidate({100, 100}) == 0);
+    assert(select_earliest_1rtt_candidate({0, 0}) == kNoHandshakeRaceWinner);
+
+    // A fallback is permitted only before nghttp3 accepted request HEADERS;
+    // cancellation and an already committed request must never be replayed.
+    assert(can_fail_over_before_request_commit(true, false, false));
+    assert(!can_fail_over_before_request_commit(false, false, false));
+    assert(!can_fail_over_before_request_commit(true, true, false));
+    assert(!can_fail_over_before_request_commit(true, false, true));
+    assert(!can_fail_over_before_request_commit(true, false, false, false));
+
+    assert(elapsed_ns(100, 90) == 10);
+    assert(elapsed_ns(90, 100) == 0);
+    assert(saturating_elapsed(90, 100) == 0);
+    assert(deadline_elapsed_ns(200, 100, 100));
+    assert(!deadline_elapsed_ns(99, 100, 1));
+    assert(!deadline_elapsed_ns(200, 0, 100));
+
+    // A separate Connect budget begins when DNS finishes, not when DNS began.
+    constexpr uint64_t dns_started_at = 100;
+    constexpr uint64_t dns_completed_at = 160;
+    constexpr uint64_t connect_timeout_ns = 50;
+    assert(deadline_elapsed_ns(200, dns_started_at, connect_timeout_ns));
+    assert(!deadline_elapsed_ns(200, dns_completed_at, connect_timeout_ns));
+    assert(deadline_elapsed_ns(211, dns_completed_at, connect_timeout_ns));
+
+    size_t body_remaining = 0;
+    const bool has_remaining_body = request_body_remaining(10, 4, &body_remaining);
+    assert(has_remaining_body);
+    assert(body_remaining == 6);
+    const bool rejected_body_offset = request_body_remaining(4, 10, &body_remaining);
+    assert(!rejected_body_offset);
+    assert(request_body_can_advance(4, 6, 10));
+    assert(!request_body_can_advance(4, 7, 10));
+    assert(request_body_next_chunk_size(kMaxHttp3DataReaderBytes + 1) == kMaxHttp3DataReaderBytes);
+
+    HandshakeStreamBuffer handshake_stream_buffer;
+    const uint8_t settings[] = {0x00, 0x04, 0x00};
+    const bool buffered_settings =
+        handshake_stream_buffer.append(0, 3, 0, settings, sizeof(settings));
+    assert(buffered_settings);
+    const bool buffered_qpack_fin = handshake_stream_buffer.append(1, 7, 0, nullptr, 0);
+    assert(buffered_qpack_fin);
+    assert(handshake_stream_buffer.buffered_bytes() == sizeof(settings));
+    assert(handshake_stream_buffer.events().size() == 2);
+    assert(handshake_stream_buffer.events()[0].stream_id == 3);
+    assert(handshake_stream_buffer.events()[0].data[1] == 0x04);
+    assert(handshake_stream_buffer.events()[1].stream_id == 7);
+    std::vector<uint8_t> oversized_handshake_data(HandshakeStreamBuffer::kMaxBytes + 1);
+    const bool rejected_oversized_handshake_data = handshake_stream_buffer.append(
+        0, 11, 0, oversized_handshake_data.data(), oversized_handshake_data.size());
+    assert(!rejected_oversized_handshake_data);
+    handshake_stream_buffer.clear();
+    assert(handshake_stream_buffer.events().empty());
+    assert(handshake_stream_buffer.buffered_bytes() == 0);
+
+    // Local streaming backpressure is not a peer read-idle failure.
+    assert(!receive_credit_blocked_by_consumer(0, 0));
+    assert(receive_credit_blocked_by_consumer(kReceiveBufferPerStreamHighWatermark, 0));
+    assert(receive_credit_blocked_by_consumer(0, kReceiveBufferPerConnectionLimit));
+
+    // Linux/Android drains all immediately available UDP packets with one
+    // non-blocking recvmmsg() call while preserving datagram boundaries.
+    UdpSocket receiver;
+    const bool receiver_opened = receiver.open(AF_INET);
+    assert(receiver_opened);
+    const bool receiver_bound = receiver.bind_any();
+    assert(receiver_bound);
+    receiver.set_nonblocking();
+    sockaddr_storage receiver_address{};
+    socklen_t receiver_address_length = sizeof(receiver_address);
+    const bool receiver_address_available =
+        receiver.local_address(receiver_address, receiver_address_length);
+    assert(receiver_address_available);
+    const auto* receiver_v4 = reinterpret_cast<const sockaddr_in*>(&receiver_address);
+    UdpSocket sender;
+    const bool sender_opened = sender.open(AF_INET);
+    assert(sender_opened);
+    const bool sender_connected =
+        sender.connect({"127.0.0.1", ntohs(receiver_v4->sin_port), static_cast<int>(AF_INET)});
+    assert(sender_connected);
+    const std::array<uint8_t, 3> first{{1, 2, 3}};
+    const std::array<uint8_t, 2> second{{4, 5}};
+    const std::array<uint8_t, 1> third{{6}};
+    const ssize_t first_sent = sender.send({first.data(), first.size(), 0});
+    const ssize_t second_sent = sender.send({second.data(), second.size(), 0});
+    const ssize_t third_sent = sender.send({third.data(), third.size(), 0});
+    assert(first_sent == static_cast<ssize_t>(first.size()));
+    assert(second_sent == static_cast<ssize_t>(second.size()));
+    assert(third_sent == static_cast<ssize_t>(third.size()));
+    std::array<std::array<uint8_t, 16>, 3> receive_storage{};
+    std::array<UdpReceiveDatagram, 3> received_datagrams{};
+    for (size_t i = 0; i < received_datagrams.size(); ++i) {
+        received_datagrams[i].data = receive_storage[i].data();
+        received_datagrams[i].capacity = receive_storage[i].size();
+    }
+    const ssize_t received_count =
+        receiver.recv_batch(received_datagrams.data(), received_datagrams.size());
+    assert(received_count == 3);
+    assert(received_datagrams[0].size == first.size());
+    assert(received_datagrams[1].size == second.size());
+    assert(received_datagrams[2].size == third.size());
+    assert(receive_storage[0][0] == 1 && receive_storage[1][0] == 4 && receive_storage[2][0] == 6);
+
+    JniBodyBatch jni_batch;
+    const std::array<uint8_t, 4> jni_chunk{{1, 2, 3, 4}};
+    const size_t first_jni_append = jni_batch.append(jni_chunk.data(), jni_chunk.size(), 100);
+    assert(first_jni_append == jni_chunk.size());
+    assert(!jni_batch.should_flush(100));
+    const size_t second_jni_append =
+        jni_batch.append(jni_chunk.data(), jni_chunk.size(), 100 + JniBodyBatch::kFlushDelayNs - 1);
+    assert(second_jni_append == jni_chunk.size());
+    assert(!jni_batch.should_flush(100 + JniBodyBatch::kFlushDelayNs - 1));
+    const size_t third_jni_append =
+        jni_batch.append(jni_chunk.data(), jni_chunk.size(), 100 + JniBodyBatch::kFlushDelayNs);
+    assert(third_jni_append == jni_chunk.size());
+    assert(jni_batch.should_flush(100 + JniBodyBatch::kFlushDelayNs));
+    assert(jni_batch.size() == jni_chunk.size() * 3);
+    jni_batch.clear();
+    std::vector<uint8_t> full_jni_batch(JniBodyBatch::kFlushBytes);
+    const size_t full_jni_append =
+        jni_batch.append(full_jni_batch.data(), full_jni_batch.size(), 200);
+    assert(full_jni_append == full_jni_batch.size());
+    assert(jni_batch.should_flush(200));
+
+    WakeupCoalescer credit_wakeup;
+    const bool first_credit_wakeup = credit_wakeup.request();
+    const bool duplicate_credit_wakeup = credit_wakeup.request();
+    assert(first_credit_wakeup);
+    assert(!duplicate_credit_wakeup);
+    assert(credit_wakeup.pending());
+    credit_wakeup.reset();
+    const bool reset_credit_wakeup = credit_wakeup.request();
+    assert(reset_credit_wakeup);
+
+    DnsWaitState dns_wait;
+    bool dns_wait_observed = false;
+    std::thread dns_wait_thread([&] {
+        std::unique_lock<std::mutex> lock(dns_wait.mutex);
+        dns_wait.changed.wait(lock, [&] { return dns_wait.complete; });
+        dns_wait_observed = true;
+    });
+    {
+        std::lock_guard<std::mutex> lock(dns_wait.mutex);
+        dns_wait.complete = true;
+    }
+    dns_wait.changed.notify_all();
+    dns_wait_thread.join();
+    assert(dns_wait_observed);
+
+    DnsCache cache({.max_entries = 1, .positive_ttl_ms = 1000, .negative_ttl_ms = 1000});
+    cache.put_success("ONE.TEST.", 443, 1, endpoints);
+    std::vector<ResolvedEndpoint> cached;
+    const bool positive_cache_hit = cache.lookup("one.test", 443, 1, cached);
+    assert(positive_cache_hit && cached.size() == 2);
+    cache.put_failure("missing.test", 443, 1);
+    cached.clear();
+    const bool negative_cache_hit = cache.lookup("missing.test", 443, 1, cached);
+    assert(negative_cache_hit && cached.empty());
+    cache.invalidate_network(2);
+    const bool invalidated_cache_hit = cache.lookup("one.test", 443, 1, cached);
+    assert(!invalidated_cache_hit);
+
+    DnsCache short_success_cache;
+    short_success_cache.put_success("platform.test", 443, 1, endpoints);
+    cached.clear();
+    const bool platform_positive_cache_hit =
+        short_success_cache.lookup("platform.test", 443, 1, cached);
+    assert(platform_positive_cache_hit);
+    short_success_cache.put_failure("missing-platform.test", 443, 1);
+    const bool platform_negative_cache_hit =
+        short_success_cache.lookup("missing-platform.test", 443, 1, cached);
+    assert(!platform_negative_cache_hit);
+    std::cout << "core tests passed\n";
+}

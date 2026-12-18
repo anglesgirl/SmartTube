@@ -664,9 +664,8 @@ public class GeneralSettingsPresenter extends BasePresenter<Void> {
         if (proxyManager.isProxySupported()) {
             settingsPresenter.appendSingleSwitch(UiOptionItem.from(getContext().getString(R.string.enable_web_proxy),
                     option -> {
-                        // Proxy with authentication supported only by OkHttp
                         mPlayerTweaksData.setPlayerDataSource(
-                                option.isSelected() ? PlayerTweaksData.PLAYER_DATA_SOURCE_OKHTTP : Utils.getFasterDataSource());
+                                PlayerTweaksData.PLAYER_DATA_SOURCE_H3);
                         mGeneralData.setProxyEnabled(option.isSelected());
                         new WebProxyDialog(getContext()).enable(option.isSelected());
                         if (option.isSelected()) {
@@ -701,8 +700,7 @@ public class GeneralSettingsPresenter extends BasePresenter<Void> {
 
         options.add(UiOptionItem.from(getContext().getString(R.string.default_option),
                 option -> {
-                    // OkHttp is the only engine that supports custom DNS
-                    mPlayerTweaksData.setPlayerDataSource(Utils.getFasterDataSource());
+                    mPlayerTweaksData.setPlayerDataSource(PlayerTweaksData.PLAYER_DATA_SOURCE_H3);
                     mPlayerTweaksData.setPreferredDnsType(PlayerTweaksData.DNS_TYPE_SYSTEM);
                     mRestartApp = true;
                 },
@@ -711,8 +709,7 @@ public class GeneralSettingsPresenter extends BasePresenter<Void> {
         options.add(UiOptionItem.from("IPv4 DNS",
                 getContext().getString(R.string.prefer_ipv4_desc),
                 option -> {
-                    // OkHttp is the only engine that supports custom DNS
-                    mPlayerTweaksData.setPlayerDataSource(PlayerTweaksData.PLAYER_DATA_SOURCE_OKHTTP);
+                    mPlayerTweaksData.setPlayerDataSource(PlayerTweaksData.PLAYER_DATA_SOURCE_H3);
                     mPlayerTweaksData.setPreferredDnsType(PlayerTweaksData.DNS_TYPE_IPV4);
                     mRestartApp = true;
                 },
@@ -721,8 +718,7 @@ public class GeneralSettingsPresenter extends BasePresenter<Void> {
         options.add(UiOptionItem.from("Google DNS",
                 getContext().getString(R.string.prefer_ipv4_desc),
                 option -> {
-                    // OkHttp is the only engine that supports custom DNS
-                    mPlayerTweaksData.setPlayerDataSource(PlayerTweaksData.PLAYER_DATA_SOURCE_OKHTTP);
+                    mPlayerTweaksData.setPlayerDataSource(PlayerTweaksData.PLAYER_DATA_SOURCE_H3);
                     mPlayerTweaksData.setPreferredDnsType(PlayerTweaksData.DNS_TYPE_GOOGLE);
                     mRestartApp = true;
                 },
