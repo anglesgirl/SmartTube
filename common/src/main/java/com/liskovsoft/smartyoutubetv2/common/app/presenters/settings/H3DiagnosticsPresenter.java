@@ -47,6 +47,7 @@ public class H3DiagnosticsPresenter extends BasePresenter<Void> {
                 .append("系统 Private DNS / DoT: ").append(getPrivateDnsStatus()).append("\n")
                 .append("Browse POST Call.Factory 入口累计（本进程）：").append(callFactoryEntries).append("\n")
                 .append("诊断阶段：BrowsePresenter focus/load/subscribe → Home Observable → BrowseService2 before Retrofit → Call.Factory → H3 outcome\n")
+                .append(KatHttp3Diagnostics.lastResolvedSummary()).append("\n")
                 .append("请求参数、Cookie、认证信息和请求正文不会显示\n\n")
                 .append("最近 Browse 加载阶段 / 传输：\n");
 
