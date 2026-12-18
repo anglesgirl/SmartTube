@@ -50,6 +50,8 @@ jobs:
           EOF
 
       - name: Build fdroid debug (h3test)
+        env:
+          KAT_DOH_ENDPOINT: ${{ secrets.KAT_DOH_ENDPOINT }}
         run: ./gradlew assembleStfdroidDebug -Pkathttp3Abis=arm64-v8a,armeabi-v7a
 
       - name: Upload APKs

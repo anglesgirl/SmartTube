@@ -48,6 +48,8 @@ public class AboutSimpleSettingsPresenter extends BasePresenter<Void> {
         OptionItem diagnosticsOption = UiOptionItem.from("H3 / DNS 诊断（测试）",
                 option -> H3DiagnosticsPresenter.instance(getContext()).show());
         settingsPresenter.appendSingleButton(diagnosticsOption);
+        settingsPresenter.appendSingleButton(UiOptionItem.from("DoH 端点设置（测试）",
+                option -> DohSettingsPresenter.show(getContext())));
     }
 
     private void appendAutoUpdateSwitch(AppDialogPresenter settingsPresenter) {
