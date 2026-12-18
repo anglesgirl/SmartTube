@@ -1191,13 +1191,42 @@ bool QuicClient::restart_precommit_fallback() {
 }
 
 bool QuicClient::run_handshake_race() {
-    constexpr uint64_t kFamilyFallbackDelayNs = 250 * NGTCP2_MILLISECONDS;
-    const HappyEyeballsPlan plan = make_happy_eyeballs_plan(endpoints_);
-    if (!plan.enabled()) return false;
+    constexpr uint64_t kCandidateStaggerNs = 250 * NGTCP2_MILLISECONDS;
+    constexpr size_t kMaxRaceCandidates = 8;
+    if (endpoints_.size() < 2) return false;
+    // Race every resolved address (family-interleaved, capped), staggered.
+    // A single dead/filtered IP must not eat the whole handshake budget:
+    // previously only the first IPv4 + first IPv6 raced and the rest were
+    // tried sequentially after the race had already burned the timeouts.
+    std::vector<ResolvedEndpoint> race_endpoints;
+    {
+        std::vector<ResolvedEndpoint> v4, v6;
+        for (const auto& ep : endpoints_) {
+            bool dup = false;
+            for (const auto& kept : race_endpoints) dup = dup || (kept.ip == ep.ip && kept.port == ep.port);
+            if (dup) continue;
+            race_endpoints.push_back(ep);
+            (ep.family == AF_INET6 ? v6 : v4).push_back(ep);
+        }
+        race_endpoints.clear();
+        for (size_t i = 0; race_endpoints.size() < kMaxRaceCandidates && (i < v4.size() || i < v6.size()); ++i) {
+            if (i < v4.size() && race_endpoints.size() < kMaxRaceCandidates) race_endpoints.push_back(v4[i]);
+            if (i < v6.size() && race_endpoints.size() < kMaxRaceCandidates) race_endpoints.push_back(v6[i]);
+        }
+    }
+    if (race_endpoints.size() < 2) return false;
+    for (const auto& ep : race_endpoints)
+        KATHTTP3_LOG_INFO("Handshake race candidate %s (%s)\n", ep.ip.c_str(),
+                          ep.family == AF_INET6 ? "IPv6" : "IPv4");
     random_failed_.store(false, std::memory_order_release);
-    if (!start_handshake_candidate(endpoints_[plan.primary])) return false;
+    size_t next_candidate = 0;
+    if (!start_handshake_candidate(race_endpoints[next_candidate++])) return false;
     const uint64_t race_started = now_ns();
-    bool fallback_started = false;
+    uint64_t last_candidate_started = race_started;
+    auto all_started_failed = [&]() {
+        for (const auto& c : handshake_candidates_) if (c && !c->failed) return false;
+        return true;
+    };
 
     auto write_candidate = [](HandshakeCandidate& candidate, uint64_t now) -> bool {
         uint8_t packet[NGTCP2_MAX_PKTLEN];
@@ -1220,11 +1249,16 @@ bool QuicClient::run_handshake_race() {
             return false;
         }
         const uint64_t now = now_ns();
-        if (!fallback_started && (elapsed_ns(now, race_started) >= kFamilyFallbackDelayNs ||
-                                  handshake_candidates_.front()->failed)) {
-            fallback_started = true;
-            if (!start_handshake_candidate(endpoints_[plan.fallback])) {
-                terminal_error_ = KATHTTP3_ERR_QUIC;
+        if (next_candidate < race_endpoints.size() &&
+            (elapsed_ns(now, last_candidate_started) >= kCandidateStaggerNs || all_started_failed())) {
+            const ResolvedEndpoint& ep = race_endpoints[next_candidate++];
+            last_candidate_started = now;
+            if (!start_handshake_candidate(ep)) {
+                KATHTTP3_LOG_ERR("Handshake race candidate %s failed to start\n", ep.ip.c_str());
+                if (all_started_failed() && next_candidate >= race_endpoints.size()) {
+                    terminal_error_ = KATHTTP3_ERR_QUIC;
+                    return false;
+                }
             }
         }
         std::vector<uint64_t> ready_at;
@@ -1254,14 +1288,14 @@ bool QuicClient::run_handshake_race() {
                  static_cast<short>(POLLIN | (candidate->sock.wants_write() ? POLLOUT : 0)), 0});
             polled.push_back(candidate.get());
         }
-        if (fds.empty() && fallback_started) {
+        if (fds.empty() && next_candidate >= race_endpoints.size()) {
             terminal_error_ = KATHTTP3_ERR_QUIC;
             return false;
         }
         int timeout_ms = 10;
-        if (!fallback_started) {
-            uint64_t remaining = kFamilyFallbackDelayNs -
-                                 std::min(elapsed_ns(now, race_started), kFamilyFallbackDelayNs);
+        if (next_candidate < race_endpoints.size()) {
+            uint64_t remaining = kCandidateStaggerNs -
+                                 std::min(elapsed_ns(now, last_candidate_started), kCandidateStaggerNs);
             timeout_ms = static_cast<int>(std::min<uint64_t>(remaining / NGTCP2_MILLISECONDS, 10));
         }
         if (!fds.empty() && poll(fds.data(), fds.size(), timeout_ms) < 0 && errno != EINTR) {
@@ -1309,6 +1343,10 @@ bool QuicClient::run_handshake_race() {
                                     timeouts_.handshake_ms * NGTCP2_MILLISECONDS)) {
                 candidate.failed = true;
                 terminal_error_ = KATHTTP3_ERR_HANDSHAKE_TIMEOUT;
+                KATHTTP3_LOG_ERR("Handshake race candidate %s timed out after %llums\n",
+                                 candidate.endpoint.ip.c_str(),
+                                 static_cast<unsigned long long>(
+                                     elapsed_ns(progressed_at, candidate.started_at) / NGTCP2_MILLISECONDS));
             }
         }
     }
@@ -1337,7 +1375,7 @@ void QuicClient::run() {
         has_ipv4 = has_ipv4 || endpoint.family == AF_INET;
         has_ipv6 = has_ipv6 || endpoint.family == AF_INET6;
     }
-    if (has_ipv4 && has_ipv6 && !(enable_0rtt_ && tls_ctx_.has_early_resumption(origin_.host))) {
+    if (endpoints_.size() > 1 && !(enable_0rtt_ && tls_ctx_.has_early_resumption(origin_.host))) {
         if (run_handshake_race()) {
             /* Exactly one candidate owns the connection now.  Requests have
              * remained pending until this point, so this is safe for POST and
