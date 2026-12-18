@@ -2,6 +2,8 @@ name: Build KatHttp3 Test APK
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ "kat-http3-review" ]
 
 jobs:
   build:
